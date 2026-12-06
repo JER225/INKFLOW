@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# WebView2 runtime cache & local storage
+.webview_data/
+
+# Machine-specific Windows shortcut binaries
+*.lnk
+
+# Temp files
+*.tmp
+.DS_Store
+Thumbs.db

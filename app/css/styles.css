@@ -1,0 +1,797 @@
+/* ==========================================================================
+ * styles.css — InkFlow 极简手写笔记与 PDF 批注
+ * 设计语言：Apple Notes / Concepts 极简、克制、半透明毛玻璃悬浮胶囊
+ * ========================================================================== */
+
+:root {
+  --bg-desk: #EEF0F5;
+  --bg-desk-dots: rgba(15, 23, 42, 0.045);
+
+  --glass-bg: rgba(255, 255, 255, 0.76);
+  --glass-border: rgba(255, 255, 255, 0.72);
+  --glass-outer-stroke: rgba(15, 23, 42, 0.08);
+  --glass-shadow:
+    0 12px 34px -6px rgba(15, 23, 42, 0.12),
+    0 2px 8px rgba(15, 23, 42, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.82);
+
+  --popover-bg: rgba(252, 252, 254, 0.90);
+  --text-primary: #18181B;
+  --text-secondary: #52525B;
+  --text-muted: #71717A;
+
+  --btn-hover: rgba(15, 23, 42, 0.06);
+  --btn-active-bg: rgba(15, 23, 42, 0.10);
+  --accent: #2563EB;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+  --divider: rgba(15, 23, 42, 0.09);
+
+  --sheet-shadow:
+    0 10px 30px -8px rgba(15, 23, 42, 0.11),
+    0 1px 3px rgba(15, 23, 42, 0.06),
+    0 0 0 1px rgba(15, 23, 42, 0.04);
+
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+}
+
+html[data-theme="dark"] {
+  --bg-desk: #111318;
+  --bg-desk-dots: rgba(255, 255, 255, 0.035);
+
+  --glass-bg: rgba(28, 30, 38, 0.76);
+  --glass-border: rgba(255, 255, 255, 0.11);
+  --glass-outer-stroke: rgba(0, 0, 0, 0.45);
+  --glass-shadow:
+    0 16px 40px -6px rgba(0, 0, 0, 0.52),
+    0 4px 12px rgba(0, 0, 0, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+
+  --popover-bg: rgba(30, 32, 41, 0.92);
+  --text-primary: #F4F4F6;
+  --text-secondary: #A1A1AA;
+  --text-muted: #71717A;
+
+  --btn-hover: rgba(255, 255, 255, 0.08);
+  --btn-active-bg: rgba(255, 255, 255, 0.14);
+  --accent: #60A5FA;
+  --accent-soft: rgba(96, 165, 250, 0.18);
+  --divider: rgba(255, 255, 255, 0.10);
+
+  --sheet-shadow:
+    0 18px 42px -10px rgba(0, 0, 0, 0.62),
+    0 2px 8px rgba(0, 0, 0, 0.4),
+    0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  background-color: var(--bg-desk);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--bg-desk);
+  background-image: radial-gradient(var(--bg-desk-dots) 1px, transparent 1px);
+  background-size: 20px 20px;
+  transition: background-color 0.25s ease;
+}
+
+/* ==========================================================================
+ * 主画布滚动视口（严格拦截默认浏览器触控手势，交由自定义 Pointer Events 处理）
+ * ========================================================================== */
+#viewport {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  touch-action: none; /* 核心：接管单指平移与双指捏合缩放，杜绝系统默认手势干扰 */
+  overscroll-behavior: none;
+  position: relative;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(120, 125, 140, 0.32) transparent;
+}
+
+#viewport.is-grabbing {
+  cursor: grabbing;
+}
+
+#viewport::-webkit-scrollbar {
+  width: 8px;
+}
+
+#viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+#viewport::-webkit-scrollbar-thumb {
+  background: rgba(125, 130, 145, 0.28);
+  border-radius: 99px;
+}
+
+#viewport::-webkit-scrollbar-thumb:hover {
+  background: rgba(125, 130, 145, 0.45);
+}
+
+#canvas-stage {
+  min-height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 86px 24px 96px;
+  transition: padding 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+#app[data-dock="bottom"] #canvas-stage {
+  padding: 36px 24px 108px;
+}
+
+#app.focus-mode #canvas-stage {
+  padding: 28px 24px 68px;
+}
+
+#pages-container {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 26px;
+  will-change: transform;
+}
+
+.page-wrapper {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.page-sheet {
+  position: relative;
+  background: #FFFFFF;
+  border-radius: 6px;
+  box-shadow: var(--sheet-shadow);
+  overflow: hidden;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.layer-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.bg-canvas {
+  z-index: 1;
+}
+
+.hl-canvas {
+  z-index: 2;
+  mix-blend-mode: multiply;
+}
+
+.ink-canvas {
+  z-index: 3;
+}
+
+.live-canvas {
+  z-index: 4;
+}
+
+.page-number-tag {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  z-index: 5;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: rgba(100, 116, 139, 0.72);
+  background: rgba(248, 250, 252, 0.65);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+
+/* 底部随时新增页面胶囊按钮 */
+.add-page-pill {
+  margin-top: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 20px;
+  border-radius: 999px;
+  border: 1px dashed var(--divider);
+  background: var(--glass-bg);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
+  transition: all 0.18s ease;
+}
+
+.add-page-pill:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--popover-bg);
+  transform: translateY(-1px);
+}
+
+.add-page-pill:active {
+  transform: translateY(0) scale(0.98);
+}
+
+/* ==========================================================================
+ * 半透明磨砂悬浮胶囊工具栏（Floating Frosted Capsule Toolbar）
+ * ========================================================================== */
+.toolbar-anchor {
+  position: fixed;
+  left: 50%;
+  top: 16px;
+  transform: translate3d(-50%, 0, 0);
+  z-index: 100;
+  max-width: calc(100vw - 24px);
+  transition:
+    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.24s ease;
+}
+
+#app[data-dock="bottom"] .toolbar-anchor {
+  top: auto;
+  bottom: 18px;
+}
+
+#app.focus-mode .toolbar-anchor {
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(-50%, -26px, 0) scale(0.97);
+}
+
+#app[data-dock="bottom"].focus-mode .toolbar-anchor {
+  transform: translate3d(-50%, 26px, 0) scale(0.97);
+}
+
+.floating-capsule {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: var(--glass-bg);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border: 1px solid var(--glass-border);
+  outline: 1px solid var(--glass-outer-stroke);
+  box-shadow: var(--glass-shadow);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.floating-capsule::-webkit-scrollbar {
+  display: none;
+}
+
+.tool-group {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.tool-divider {
+  width: 1px;
+  height: 22px;
+  background: var(--divider);
+  margin: 0 4px;
+  flex-shrink: 0;
+}
+
+/* 通用图标按钮 */
+.icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 36px;
+  height: 36px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
+  flex-shrink: 0;
+}
+
+.icon-btn svg {
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.85;
+  flex-shrink: 0;
+}
+
+.icon-btn:hover:not(:disabled) {
+  background: var(--btn-hover);
+}
+
+.icon-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.icon-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+}
+
+.icon-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 导出 PDF 强调胶囊按钮 */
+.icon-btn.primary-pill {
+  background: var(--text-primary);
+  color: var(--bg-desk);
+  padding: 0 13px;
+  font-weight: 600;
+}
+
+.icon-btn.primary-pill:hover {
+  opacity: 0.9;
+  background: var(--text-primary);
+}
+
+/* 荧光黄高亮笔专属按钮状态 */
+.highlighter-btn .hl-nib-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: #FACC15;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15);
+}
+
+.highlighter-btn.active {
+  background: rgba(250, 204, 21, 0.24);
+  color: #B45309;
+  box-shadow: inset 0 0 0 1.5px rgba(234, 179, 8, 0.65);
+}
+
+html[data-theme="dark"] .highlighter-btn.active {
+  color: #FDE047;
+}
+
+/* 墨水配色圆点按钮 */
+.color-palette {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 3px;
+}
+
+.swatch-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.88);
+  background: var(--swatch-color, #1C1C1E);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+  cursor: pointer;
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.16s ease;
+  flex-shrink: 0;
+}
+
+html[data-theme="dark"] .swatch-btn {
+  border-color: rgba(255, 255, 255, 0.26);
+}
+
+.swatch-btn:hover {
+  transform: scale(1.1);
+}
+
+.swatch-btn.active {
+  transform: scale(1.16);
+  box-shadow:
+    0 0 0 2px var(--glass-bg),
+    0 0 0 4px var(--swatch-color, #2563EB);
+}
+
+/* 3 档笔画粗细调节 */
+.size-selector {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  background: rgba(120, 125, 140, 0.08);
+  padding: 3px;
+  border-radius: 999px;
+}
+
+.size-btn {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.size-dot {
+  border-radius: 50%;
+  background: var(--text-secondary);
+  transition: background-color 0.15s ease, transform 0.15s ease;
+}
+
+.size-btn:hover .size-dot {
+  background: var(--text-primary);
+}
+
+.size-btn.active {
+  background: var(--popover-bg);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
+}
+
+.size-btn.active .size-dot {
+  background: var(--accent);
+}
+
+/* 缩放数值读数 */
+.zoom-readout {
+  min-width: 50px;
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* ==========================================================================
+ * 弹出菜单（新建纸张选择 / 打开文件选择）
+ * ========================================================================== */
+.popover-panel {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 12px;
+  min-width: 248px;
+  padding: 12px;
+  border-radius: 18px;
+  background: var(--popover-bg);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border: 1px solid var(--glass-border);
+  outline: 1px solid var(--glass-outer-stroke);
+  box-shadow: var(--glass-shadow);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-6px) scale(0.98);
+  transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  z-index: 120;
+}
+
+#app[data-dock="bottom"] .popover-panel {
+  top: auto;
+  bottom: calc(100% + 10px);
+  transform: translateY(6px) scale(0.98);
+}
+
+.popover-panel.open {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
+}
+
+.popover-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin: 0 4px 8px;
+  letter-spacing: 0.03em;
+}
+
+.paper-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.paper-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 8px;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: rgba(125, 130, 145, 0.04);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.paper-card:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.paper-thumb {
+  width: 48px;
+  height: 60px;
+  border-radius: 4px;
+  background-color: #FFFFFF;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.06);
+}
+
+.paper-thumb.ruled {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent 8px,
+    rgba(90, 125, 180, 0.35) 8px,
+    rgba(90, 125, 180, 0.35) 9px
+  );
+}
+
+.paper-thumb.grid {
+  background-image:
+    linear-gradient(to right, rgba(90, 125, 180, 0.28) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(90, 125, 180, 0.28) 1px, transparent 1px);
+  background-size: 8px 8px;
+}
+
+.paper-thumb.dotted {
+  background-image: radial-gradient(rgba(90, 120, 165, 0.52) 1px, transparent 1px);
+  background-size: 8px 8px;
+}
+
+.menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.menu-item-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 11px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.menu-item-btn:hover {
+  background: var(--btn-hover);
+}
+
+.menu-item-btn svg {
+  width: 17px;
+  height: 17px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.menu-sub {
+  display: block;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+  margin-top: 1px;
+}
+
+/* ==========================================================================
+ * 专注书写模式唤醒按钮、状态微胶囊与橡皮擦实时圈型光标
+ * ========================================================================== */
+.exit-focus-pill {
+  position: fixed;
+  top: 16px;
+  right: 18px;
+  z-index: 110;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  box-shadow: var(--glass-shadow);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-10px);
+  transition: all 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+#app.focus-mode .exit-focus-pill {
+  opacity: 0.78;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+#app.focus-mode .exit-focus-pill:hover {
+  opacity: 1;
+  color: var(--text-primary);
+}
+
+/* 底部极简信息微胶囊 */
+.bottom-hud {
+  position: fixed;
+  left: 18px;
+  right: 18px;
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+  z-index: 80;
+  transition: opacity 0.25s ease;
+}
+
+#app[data-dock="bottom"] .bottom-hud {
+  bottom: auto;
+  top: 14px;
+}
+
+#app.focus-mode .bottom-hud {
+  opacity: 0;
+}
+
+.hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--glass-bg);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--glass-border);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10B981;
+  transition: background-color 0.2s ease, transform 0.2s ease;
+}
+
+#input-status-badge[data-mode="pen"] .status-dot {
+  background: #2563EB;
+  transform: scale(1.25);
+}
+
+#input-status-badge[data-mode="touch"] .status-dot {
+  background: #F59E0B;
+}
+
+#input-status-badge[data-mode="palm"] .status-dot {
+  background: #EF4444;
+}
+
+.doc-title-sep {
+  opacity: 0.35;
+}
+
+#doc-title-badge {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+/* 橡皮擦实时悬浮圈 */
+#eraser-cursor {
+  position: fixed;
+  left: 0;
+  top: 0;
+  border-radius: 50%;
+  border: 1.8px solid rgba(239, 68, 68, 0.85);
+  background: rgba(239, 68, 68, 0.12);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.7);
+  pointer-events: none;
+  z-index: 150;
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+
+#eraser-cursor.active {
+  opacity: 1;
+}
+
+/* 轻提示 Toast */
+#toast-message {
+  position: fixed;
+  left: 50%;
+  bottom: 58px;
+  transform: translate3d(-50%, 10px, 0);
+  z-index: 200;
+  padding: 8px 18px;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.86);
+  backdrop-filter: blur(14px);
+  color: #FAFAFA;
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html[data-theme="dark"] #toast-message {
+  background: rgba(244, 244, 246, 0.90);
+  color: #18181B;
+}
+
+#toast-message.visible {
+  opacity: 1;
+  transform: translate3d(-50%, 0, 0);
+}
+
+@media (max-width: 980px) {
+  .btn-label-hide-compact {
+    display: none;
+  }
+}
