@@ -201,13 +201,13 @@
 
       for (let s = 0; s < strokes.length; s++) {
         const stroke = strokes[s];
-        if (!stroke._outline) {
-          global.InkGeometry.compileStrokeGeometry(stroke);
-        }
-        if (!stroke._outline || stroke._outline.length < 3) continue;
+        const outline = global.InkGeometry.ensureStrokeOutline
+          ? global.InkGeometry.ensureStrokeOutline(stroke)
+          : stroke._outline;
+        if (!outline || outline.length < 3) continue;
 
         const mappedSvg = global.InkGeometry.polygonToSmoothSvgPath(
-          stroke._outline,
+          outline,
           mapper
         );
         if (!mappedSvg) continue;

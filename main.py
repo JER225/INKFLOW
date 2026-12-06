@@ -267,6 +267,12 @@ class DesktopBridge:
 def main() -> None:
     enable_windows_high_dpi()
 
+    # 开启 WebView2 零拷贝 GPU 光栅化与委派合成，进一步压低触控笔落墨至屏幕扫描延迟
+    os.environ.setdefault(
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+        "--enable-gpu-rasterization --enable-zero-copy --disable-renderer-backgrounding --enable-features=CanvasOopRasterization",
+    )
+
     base_dir = Path(__file__).resolve().parent
     index_html = base_dir / "app" / "index.html"
     icon_ico = base_dir / "app" / "assets" / "inkflow.ico"
