@@ -32,7 +32,7 @@
   ];
 
   const ERASER_RADIUS_LOGICAL = 7.5; // 页面逻辑坐标下的橡皮擦碰撞半径（精准适配横线行距）
-  const PALM_SHIELD_MS = 240; // 手写笔活跃后的手掌触控屏蔽窗口(ms)
+  const PALM_SHIELD_MS = 360; // 手写笔悬停/抬笔后的手掌触控屏蔽窗口(ms)
   const DRAFT_STORAGE_KEY = 'inkflow_autodraft_v1';
 
   const state = {
@@ -43,6 +43,7 @@
 
     pdfDoc: null,
     sourcePdfBytes: null,
+    cachedSourcePdfBase64: null,
 
     pages: [],
     pageDomMap: new Map(),
@@ -73,11 +74,14 @@
     draftTimer: null,
     strokeIdCounter: 1,
 
-    // 超低延迟湿墨水双缓冲
+    // 超低延迟湿墨水双缓冲与双帧无闪烁交接队列
     wetDpr: 1,
+    wetMode: 'pen',
     wetCtx: null,
     wetBufferCanvas: null,
     wetBufferCtx: null,
+    pendingWetClears: [],
+    wetClearScheduled: false,
     lastHudUpdateMs: 0,
   };
 
@@ -204,7 +208,7 @@
     };
   }
 
-  function drawNodesOnScreenCtx(ctx, nodes, sheetRect, pageW, pageH, dpr, color) {
+  function drawNodesOnScreenCtx(ctx, nodes, sheetRect, pageW, pageH, dpr, color, clipBox) {
     if (!nodes || nodes.length === 0) return;
     const sx = (sheetRect.width / pageW) * dpr;
     const sy = (sheetRect.height / pageH) * dpr;
@@ -213,9 +217,21 @@
     const avgScale = (sx + sy) * 0.5;
 
     ctx.save();
-    // 严格裁剪在当前页面边界内，防止笔尖滑出纸面留痕
+    // 严格裁剪在当前页面边界（及可选局部更新框）内
     ctx.beginPath();
-    ctx.rect(ox, oy, sheetRect.width * dpr, sheetRect.height * dpr);
+    if (clipBox) {
+      const cx0 = Math.max(ox, clipBox.minX - 2);
+      const cy0 = Math.max(oy, clipBox.minY - 2);
+      const cx1 = Math.min(ox + sheetRect.width * dpr, clipBox.maxX + 2);
+      const cy1 = Math.min(oy + sheetRect.height * dpr, clipBox.maxY + 2);
+      if (cx1 <= cx0 || cy1 <= cy0) {
+        ctx.restore();
+        return;
+      }
+      ctx.rect(cx0, cy0, cx1 - cx0, cy1 - cy0);
+    } else {
+      ctx.rect(ox, oy, sheetRect.width * dpr, sheetRect.height * dpr);
+    }
     ctx.clip();
     ctx.fillStyle = color;
 
@@ -342,9 +358,6 @@
     const inkCanvas = document.createElement('canvas');
     inkCanvas.className = 'layer-canvas ink-canvas';
 
-    const liveCanvas = document.createElement('canvas');
-    liveCanvas.className = 'layer-canvas live-canvas';
-
     const pageBadge = document.createElement('div');
     pageBadge.className = 'page-number-tag';
     pageBadge.textContent = `${index + 1}`;
@@ -352,7 +365,6 @@
     sheet.appendChild(bgCanvas);
     sheet.appendChild(hlCanvas);
     sheet.appendChild(inkCanvas);
-    sheet.appendChild(liveCanvas);
     wrapper.appendChild(sheet);
     wrapper.appendChild(pageBadge);
 
@@ -363,7 +375,6 @@
       bgCanvas,
       hlCanvas,
       inkCanvas,
-      liveCanvas,
       pageBadge,
       renderedBgScale: 0,
       renderedInkScale: 0,
@@ -390,7 +401,7 @@
   }
 
   function resizeInkLayers(entry, renderScale) {
-    const { pageModel, hlCanvas, inkCanvas, liveCanvas } = entry;
+    const { pageModel, hlCanvas, inkCanvas } = entry;
     const pw = Math.max(1, Math.round(pageModel.width * renderScale));
     const ph = Math.max(1, Math.round(pageModel.height * renderScale));
 
@@ -401,10 +412,6 @@
     if (inkCanvas.width !== pw || inkCanvas.height !== ph) {
       inkCanvas.width = pw;
       inkCanvas.height = ph;
-    }
-    if (liveCanvas.width !== pw || liveCanvas.height !== ph) {
-      liveCanvas.width = pw;
-      liveCanvas.height = ph;
     }
     entry.renderedInkScale = renderScale;
   }
@@ -559,6 +566,7 @@
    * 视图缩放与平移控制
    * ========================================================================= */
   function applyPanAndZoomStyles() {
+    if (state.pendingWetClears.length > 0) flushPendingWetClears();
     dom.pagesContainer.style.transform = `translate3d(${state.panX}px, 0px, 0px)`;
     state.pages.forEach((p) => {
       const entry = state.pageDomMap.get(p.id);
@@ -811,7 +819,8 @@
   }
 
   /**
-   * 增量刷新当前湿墨水笔画（O(1) 复杂度：仅处理最新采样点并只重绘笔尖周围微脏矩形）
+   * 湿墨水增量刷新：定型段写入离屏缓冲（只画一次），笔尖段（含预测）每次替换；
+   * 屏幕上只重绘“上一帧笔尖 + 新定型段 + 新笔尖”的并集脏矩形。钢笔与荧光笔共用这条通道。
    */
   function flushPenDrawSamples(session, rawEvents, predictedEvents) {
     const { entry, stroke, builder, sheetRect } = session;
@@ -823,116 +832,121 @@
       const ev = rawEvents[i];
       const lpt = fastClientToLogical(sheetRect, pageW, pageH, ev.clientX, ev.clientY);
       const seg = builder.pushSample(lpt.x, lpt.y, ev.pressure, ev.timeStamp);
-      if (seg && seg.length > 0) {
-        for (let k = 0; k < seg.length; k++) newlyFinalized.push(seg[k]);
-      }
+      for (let k = 0; k < seg.length; k++) newlyFinalized.push(seg[k]);
     }
 
-    // 转换硬件预测笔尖点（最多取 2 个）
     let predLogical = null;
     if (predictedEvents && predictedEvents.length > 0) {
       predLogical = [];
-      const limit = Math.min(2, predictedEvents.length);
-      for (let i = 0; i < limit; i++) {
+      for (let i = 0; i < Math.min(2, predictedEvents.length); i++) {
         const pev = predictedEvents[i];
         predLogical.push(fastClientToLogical(sheetRect, pageW, pageH, pev.clientX, pev.clientY));
       }
     }
-
     const tipNodes = builder.buildActiveTipNodes(predLogical);
 
-    // 1. 普通不透明画笔：直接走全屏 desynchronized 湿墨水层（DirectComposition 零延迟直通）
-    if (!stroke.isHighlighter && state.wetCtx && state.wetBufferCtx) {
-      const dpr = state.wetDpr;
-      const wetW = dom.wetCanvas.width;
-      const wetH = dom.wetCanvas.height;
+    if (!state.wetCtx || !state.wetBufferCtx) return;
+    const dpr = state.wetDpr;
+    const wetW = dom.wetCanvas.width;
+    const wetH = dom.wetCanvas.height;
 
-      let newCommitBox = null;
-      if (newlyFinalized.length > 0) {
-        drawNodesOnScreenCtx(
-          state.wetBufferCtx,
-          newlyFinalized,
-          sheetRect,
-          pageW,
-          pageH,
-          dpr,
-          stroke.color
-        );
-        newCommitBox = computeNodesPixelBounds(newlyFinalized, sheetRect, pageW, pageH, dpr);
-        session.totalScreenBounds = unionBounds(session.totalScreenBounds, newCommitBox);
-      }
-
-      const newTipBox = computeNodesPixelBounds(tipNodes, sheetRect, pageW, pageH, dpr);
-      session.totalScreenBounds = unionBounds(session.totalScreenBounds, newTipBox);
-
-      const dirty = unionBounds(unionBounds(session.prevTipBounds, newCommitBox), newTipBox);
-      if (dirty) {
-        const dx = Math.max(0, dirty.minX - 2);
-        const dy = Math.max(0, dirty.minY - 2);
-        const dw = Math.min(wetW - dx, dirty.maxX - dirty.minX + 4);
-        const dh = Math.min(wetH - dy, dirty.maxY - dirty.minY + 4);
-
-        if (dw > 0 && dh > 0) {
-          state.wetCtx.clearRect(dx, dy, dw, dh);
-          state.wetCtx.drawImage(state.wetBufferCanvas, dx, dy, dw, dh, dx, dy, dw, dh);
-        }
-      }
-
-      if (tipNodes.length > 0) {
-        drawNodesOnScreenCtx(state.wetCtx, tipNodes, sheetRect, pageW, pageH, dpr, stroke.color);
-      }
-      session.prevTipBounds = newTipBox;
-      return;
+    let commitBox = null;
+    if (newlyFinalized.length > 0) {
+      drawNodesOnScreenCtx(state.wetBufferCtx, newlyFinalized, sheetRect, pageW, pageH, dpr, stroke.color);
+      commitBox = computeNodesPixelBounds(newlyFinalized, sheetRect, pageW, pageH, dpr);
+      session.totalScreenBounds = unionBounds(session.totalScreenBounds, commitBox);
     }
 
-    // 2. 荧光黄高亮笔：走页面内正片叠底 liveCanvas（增量胶囊绘制，仅清空笔画自身脏包围盒）
-    const targetScale = getTargetRenderScale();
-    if (entry.renderedInkScale !== targetScale || entry.liveCanvas.width <= 1) {
-      resizeInkLayers(entry, targetScale);
+    const tipBox = computeNodesPixelBounds(tipNodes, sheetRect, pageW, pageH, dpr);
+    session.totalScreenBounds = unionBounds(session.totalScreenBounds, tipBox);
+
+    const dirty = unionBounds(unionBounds(session.prevTipBounds, commitBox), tipBox);
+    if (dirty) {
+      const dx = Math.max(0, dirty.minX - 2);
+      const dy = Math.max(0, dirty.minY - 2);
+      const dw = Math.min(wetW - dx, dirty.maxX - dirty.minX + 4);
+      const dh = Math.min(wetH - dy, dirty.maxY - dirty.minY + 4);
+      if (dw > 0 && dh > 0) {
+        state.wetCtx.clearRect(dx, dy, dw, dh);
+        state.wetCtx.drawImage(state.wetBufferCanvas, dx, dy, dw, dh, dx, dy, dw, dh);
+      }
     }
-    const useDarkPaper =
-      entry.pageModel.type === 'paper' && state.theme === 'dark' && state.darkPaperInDarkMode;
-    entry.liveCanvas.style.opacity = '0.36';
-    entry.liveCanvas.style.mixBlendMode = useDarkPaper ? 'normal' : 'multiply';
 
-    const lCtx = entry.liveCanvas.getContext('2d');
-    const sx = entry.liveCanvas.width / pageW;
-    const sy = entry.liveCanvas.height / pageH;
+    if (tipNodes.length > 0) {
+      drawNodesOnScreenCtx(state.wetCtx, tipNodes, sheetRect, pageW, pageH, dpr, stroke.color);
+    }
+    session.prevTipBounds = tipBox;
+  }
 
-    if (session.hlDirtyBox) {
-      clearBoxOnCtx(
-        lCtx,
-        session.hlDirtyBox,
-        entry.liveCanvas.width,
-        entry.liveCanvas.height
+  /**
+   * 抬笔后延迟两帧再擦除湿墨水：desynchronized 画布的更新会绕过合成器先上屏，
+   * 若立即擦除，会在干墨水层合成之前出现一帧“笔画消失”的闪烁。
+   */
+  function scheduleWetClear(box) {
+    if (!box) return;
+    state.pendingWetClears.push(box);
+    if (state.wetClearScheduled) return;
+    state.wetClearScheduled = true;
+    requestAnimationFrame(() => requestAnimationFrame(flushPendingWetClears));
+  }
+
+  function flushPendingWetClears() {
+    state.wetClearScheduled = false;
+    const boxes = state.pendingWetClears.splice(0);
+    if (boxes.length === 0 || !state.wetCtx || !state.wetBufferCtx) return;
+
+    const w = dom.wetCanvas.width;
+    const h = dom.wetCanvas.height;
+    let all = null;
+    for (let i = 0; i < boxes.length; i++) {
+      clearBoxOnCtx(state.wetBufferCtx, boxes[i], w, h);
+      all = unionBounds(all, boxes[i]);
+    }
+
+    // 若下一笔已经开始且与被清除区域重叠，把它已定型的部分补画回缓冲
+    const s = state.activePenSession;
+    const pageW = s && s.entry ? s.entry.pageModel.width : 0;
+    const pageH = s && s.entry ? s.entry.pageModel.height : 0;
+    if (s && s.mode === 'draw' && s.builder.committedSpine.length > 0) {
+      drawNodesOnScreenCtx(
+        state.wetBufferCtx,
+        s.builder.committedSpine,
+        s.sheetRect,
+        pageW,
+        pageH,
+        state.wetDpr,
+        s.stroke.color,
+        all
       );
     }
 
-    const allHlNodes = builder.committedSpine.concat(tipNodes);
-    window.InkGeometry.renderSpineSegmentCapsules(lCtx, allHlNodes, sx, sy, stroke.color);
+    const x = Math.max(0, all.minX - 2);
+    const y = Math.max(0, all.minY - 2);
+    const bw = Math.min(w - x, all.maxX - all.minX + 4);
+    const bh = Math.min(h - y, all.maxY - all.minY + 4);
+    if (bw > 0 && bh > 0) {
+      state.wetCtx.clearRect(x, y, bw, bh);
+      state.wetCtx.drawImage(state.wetBufferCanvas, x, y, bw, bh, x, y, bw, bh);
+    }
 
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (let i = 0; i < allHlNodes.length; i++) {
-      const nd = allHlNodes[i];
-      const px = nd.x * sx;
-      const py = nd.y * sy;
-      const pr = nd.r * sx + 4;
-      if (px - pr < minX) minX = px - pr;
-      if (py - pr < minY) minY = py - pr;
-      if (px + pr > maxX) maxX = px + pr;
-      if (py + pr > maxY) maxY = py + pr;
+    if (s && s.mode === 'draw') {
+      const tip = s.builder.buildActiveTipNodes(null);
+      drawNodesOnScreenCtx(state.wetCtx, tip, s.sheetRect, pageW, pageH, state.wetDpr, s.stroke.color);
+      s.prevTipBounds = unionBounds(
+        s.prevTipBounds,
+        computeNodesPixelBounds(tip, s.sheetRect, pageW, pageH, state.wetDpr)
+      );
     }
-    if (Number.isFinite(minX)) {
-      session.hlDirtyBox = {
-        minX: Math.floor(minX),
-        minY: Math.floor(minY),
-        maxX: Math.ceil(maxX),
-        maxY: Math.ceil(maxY),
-      };
-    }
+  }
+
+  function configureWetCanvasForTool(isHighlighter) {
+    const mode = isHighlighter ? 'hl' : 'pen';
+    if (state.wetMode === mode || !dom.wetCanvas) return;
+    if (state.pendingWetClears.length > 0) flushPendingWetClears();
+    // 荧光笔：湿墨水层整体 36% 不透明 + 正片叠底，笔画自交不会叠色发深，与落墨后效果一致
+    dom.wetCanvas.style.opacity = isHighlighter ? '0.36' : '1';
+    dom.wetCanvas.style.mixBlendMode = isHighlighter ? 'multiply' : 'normal';
+    state.wetMode = mode;
   }
 
   function eraseAtSegmentOnEntry(entry, x1, y1, x2, y2, removedAccumulator) {
@@ -1015,8 +1029,10 @@
         setupWetInkCanvas();
         const tier = SIZE_TIERS[state.sizeTierIndex] || SIZE_TIERS[1];
         const isHl = effectiveTool === 'highlighter';
+        configureWetCanvasForTool(isHl);
         const stroke = {
           id: `st_${Date.now()}_${state.strokeIdCounter++}`,
+          fmt: 3,
           color: isHl ? HIGHLIGHTER_COLOR.hex : state.penColor,
           width: isHl ? tier.hlWidth : tier.penWidth,
           isHighlighter: isHl,
@@ -1034,13 +1050,12 @@
           builder,
           prevTipBounds: null,
           totalScreenBounds: null,
-          hlDirtyBox: null,
         };
         state.activePenSession = session;
 
         flushPenDrawSamples(session, [e], null);
         const pct = Math.round(((e.pressure > 0 ? e.pressure : 0.5)) * 100);
-        updateInputStatus('pen', `手写笔书写 · 压感 ${pct}%`);
+        updateInputStatus('pen', `手写笔书写 · 压感 ${pct}%`, true);
       }
       return;
     }
@@ -1245,33 +1260,49 @@
         state.activePenSession = null;
 
         if (session.mode === 'draw') {
-          const { entry, stroke, builder } = session;
+          const { entry, stroke, builder, sheetRect } = session;
+          const pageW = entry.pageModel.width;
+          const pageH = entry.pageModel.height;
 
-          // 完成自然收锋（Flick Taper）与样条定型
+          // 1. 末点精确对齐真实抬笔坐标并完成半径收锋（不延伸越界）
           builder.finalizeStroke();
           entry.pageModel.strokes.push(stroke);
 
-          // O(1) 增量将这一笔落墨至干墨水层（零重绘整页开销！）
+          // 2. O(1) 增量将这一笔落墨至干墨水层（零重绘整页开销）
           drawSingleStrokeToEntryLayer(entry, stroke);
 
-          // 精准清理湿墨水层局部脏矩形
-          if (!stroke.isHighlighter && state.wetCtx && state.wetBufferCtx) {
-            const w = dom.wetCanvas.width;
-            const h = dom.wetCanvas.height;
-            clearBoxOnCtx(state.wetCtx, session.totalScreenBounds, w, h);
-            clearBoxOnCtx(state.wetBufferCtx, session.totalScreenBounds, w, h);
-          } else {
-            const liveCtx = entry.liveCanvas.getContext('2d');
-            if (session.hlDirtyBox) {
-              clearBoxOnCtx(
-                liveCtx,
-                session.hlDirtyBox,
-                entry.liveCanvas.width,
-                entry.liveCanvas.height
+          // 3. 湿墨水层即时擦除预测前导尖并补齐定型尾段，再延迟两帧清理，彻底消除抬笔闪烁与残影
+          if (state.wetCtx && state.wetBufferCtx) {
+            const dpr = state.wetDpr;
+            const wetW = dom.wetCanvas.width;
+            const wetH = dom.wetCanvas.height;
+            const tailStart = Math.max(0, builder.committedSpine.length - 1);
+            const finalTail = stroke._spine ? stroke._spine.slice(tailStart) : [];
+            const tailBox = computeNodesPixelBounds(finalTail, sheetRect, pageW, pageH, dpr);
+
+            if (finalTail.length > 0) {
+              drawNodesOnScreenCtx(
+                state.wetBufferCtx,
+                finalTail,
+                sheetRect,
+                pageW,
+                pageH,
+                dpr,
+                stroke.color
               );
-            } else {
-              liveCtx.clearRect(0, 0, entry.liveCanvas.width, entry.liveCanvas.height);
             }
+            const settleDirty = unionBounds(session.prevTipBounds, tailBox);
+            if (settleDirty) {
+              const dx = Math.max(0, settleDirty.minX - 2);
+              const dy = Math.max(0, settleDirty.minY - 2);
+              const dw = Math.min(wetW - dx, settleDirty.maxX - settleDirty.minX + 4);
+              const dh = Math.min(wetH - dy, settleDirty.maxY - settleDirty.minY + 4);
+              if (dw > 0 && dh > 0) {
+                state.wetCtx.clearRect(dx, dy, dw, dh);
+                state.wetCtx.drawImage(state.wetBufferCanvas, dx, dy, dw, dh, dx, dy, dw, dh);
+              }
+            }
+            scheduleWetClear(unionBounds(session.totalScreenBounds, settleDirty));
           }
 
           pushHistory({
@@ -1341,6 +1372,7 @@
   function startNewNotebook(paperStyle = 'ruled', sizeKey = 'a4', initialPageCount = 2) {
     state.pdfDoc = null;
     state.sourcePdfBytes = null;
+    state.cachedSourcePdfBase64 = null;
     state.currentFilePath = null;
     state.defaultPaperStyle = paperStyle;
     state.defaultPageSize = sizeKey;
@@ -1417,6 +1449,7 @@
       const loaded = await window.PdfService.loadPdfFromBytes(uint8Bytes);
       state.pdfDoc = loaded.pdfDoc;
       state.sourcePdfBytes = loaded.preservedBytes;
+      state.cachedSourcePdfBase64 = null;
       state.currentFilePath = null;
       state.undoStack = [];
       state.redoStack = [];
@@ -1454,16 +1487,25 @@
       height: p.height,
       strokes: (p.strokes || []).map((s) => ({
         id: s.id,
+        fmt: s.fmt || undefined,
         color: s.color,
         width: s.width,
         isHighlighter: Boolean(s.isHighlighter),
-        points: (s.points || []).map((pt) => ({
-          x: Number(pt.x.toFixed(2)),
-          y: Number(pt.y.toFixed(2)),
-          p: Number((pt.p || 0.5).toFixed(3)),
-        })),
+        points: (s.points || []).map((pt) => {
+          const out = {
+            x: Number(pt.x.toFixed(2)),
+            y: Number(pt.y.toFixed(2)),
+            p: Number((pt.p || 0.5).toFixed(3)),
+          };
+          if (Number.isFinite(pt.v)) out.v = Math.round(pt.v);
+          return out;
+        }),
       })),
     }));
+
+    if (includeEmbeddedPdf && state.sourcePdfBytes && !state.cachedSourcePdfBase64) {
+      state.cachedSourcePdfBase64 = window.PdfService.uint8ToBase64(state.sourcePdfBytes);
+    }
 
     const payload = {
       format: 'inkflow-note',
@@ -1475,9 +1517,7 @@
       zoom: state.zoom,
       pages: cleanPages,
       sourcePdfBase64:
-        includeEmbeddedPdf && state.sourcePdfBytes
-          ? window.PdfService.uint8ToBase64(state.sourcePdfBytes)
-          : null,
+        includeEmbeddedPdf && state.sourcePdfBytes ? state.cachedSourcePdfBase64 : null,
     };
     return JSON.stringify(payload);
   }
@@ -1494,9 +1534,11 @@
         const loaded = await window.PdfService.loadPdfFromBytes(pdfBytes);
         state.pdfDoc = loaded.pdfDoc;
         state.sourcePdfBytes = loaded.preservedBytes;
+        state.cachedSourcePdfBase64 = data.sourcePdfBase64;
       } else {
         state.pdfDoc = null;
         state.sourcePdfBytes = null;
+        state.cachedSourcePdfBase64 = null;
       }
 
       state.currentFilePath = filePath || null;
@@ -1515,6 +1557,7 @@
         height: Number(p.height) || 841.89,
         strokes: (p.strokes || []).map((s, sIdx) => ({
           id: s.id || `st_restored_${idx}_${sIdx}`,
+          fmt: s.fmt || undefined,
           color: s.color || '#1C1C1E',
           width: Number(s.width) || 4.0,
           isHighlighter: Boolean(s.isHighlighter),
@@ -1545,13 +1588,18 @@
   function scheduleAutoDraftSave() {
     if (state.draftTimer) clearTimeout(state.draftTimer);
     state.draftTimer = setTimeout(() => {
+      // 若用户正在连续书写或刚抬笔未满 2 秒，自动顺延后台草稿落盘，绝不在写字途中阻塞主线程
+      if (state.activePenSession || performance.now() - state.lastPenTime < 2200) {
+        scheduleAutoDraftSave();
+        return;
+      }
       try {
         const includePdf = !state.sourcePdfBytes || state.sourcePdfBytes.length < 2.2 * 1024 * 1024;
         if (!state.sourcePdfBytes || includePdf) {
           localStorage.setItem(DRAFT_STORAGE_KEY, serializeNotebookJson(includePdf));
         }
       } catch (_) {}
-    }, 1200);
+    }, 3200);
   }
 
   async function handleOpenAction(mode = 'any') {
@@ -1749,6 +1797,7 @@
     });
     dom.viewport.addEventListener('wheel', onViewportWheel, { passive: false });
     dom.viewport.addEventListener('scroll', () => {
+      if (state.pendingWetClears.length > 0) flushPendingWetClears();
       scheduleVisiblePagesRender(false);
       updateCurrentPageIndicator();
     });
